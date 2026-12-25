@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 import time
+import zlib
 from dataclasses import dataclass
 from datetime import date, datetime
 from urllib.parse import quote, unquote
@@ -18,10 +20,46 @@ from . import __version__
 API_URL = "https://platform.21-school.ru/services/21-school/api/v1"
 TOKEN_URL = "https://auth.21-school.ru/auth/realms/EduPowerKeycloak/protocol/openid-connect/token"
 CLIENT_ID = "s21-open-api"
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 64 * 1024
 PROJECT_STATUSES = frozenset(
     {"ASSIGNED", "REGISTERED", "IN_PROGRESS", "IN_REVIEWS", "ACCEPTED", "FAILED"}
 )
 COURSE_STATUSES = PROJECT_STATUSES - {"IN_REVIEWS"}
+
+
+@dataclass(frozen=True)
+class _BufferedResponse:
+    """Bounded in-memory response read from httpx.AsyncClient.stream()."""
+
+    status_code: int
+    headers: httpx.Headers
+    content: bytes
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+    def json(self):
+        return json.loads(self.content)
+
+
+def _content_encodings(headers: httpx.Headers) -> list[str]:
+    encodings: list[str] = []
+    for raw in headers.get_list("content-encoding"):
+        for part in raw.split(","):
+            token = part.strip().lower()
+            if token and token != "identity":
+                encodings.append(token)
+    return encodings
+
+
+def _too_large_error() -> School21Error:
+    return School21Error(502, "School21 вернула слишком большой ответ.")
+
+
+def _bad_encoding_error() -> School21Error:
+    return School21Error(502, "School21 вернула некорректный формат сжатия ответа.")
 
 
 class School21Error(Exception):
@@ -246,11 +284,16 @@ async def collect_overview(client, login: str | None = None) -> dict:
 class School21Client:
     demo = False
 
-    def __init__(self, *, transport=None) -> None:
+    def __init__(self, *, transport=None, max_response_bytes: int = MAX_RESPONSE_BYTES) -> None:
         self.login_name: str | None = None
+        self._max_response_bytes = max_response_bytes
         self._http = httpx.AsyncClient(
             transport=transport, timeout=20, follow_redirects=False, trust_env=False,
-            headers={"User-Agent": f"S21-Compass/{__version__}", "Accept": "application/json"},
+            headers={
+                "User-Agent": f"S21-Compass/{__version__}",
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+            },
         )
         self._access_token: str | None = None
         self._refresh_token: str | None = None
@@ -278,12 +321,84 @@ class School21Client:
         if generation != self._generation or self._closed:
             raise _response_error(401)
 
-    async def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
+    async def _read_bounded_body(self, response: httpx.Response) -> bytes:
+        limit = self._max_response_bytes
+        encodings = _content_encodings(response.headers)
+        if len(encodings) > 1 or any(enc not in {"gzip", "deflate"} for enc in encodings):
+            raise _bad_encoding_error()
+
+        if not encodings:
+            raw_length = response.headers.get("content-length")
+            if raw_length is not None:
+                try:
+                    if int(raw_length.strip()) > limit:
+                        raise _too_large_error()
+                except ValueError:
+                    pass
+
+        # In-memory MockTransport responses constructed with content=/json=/text= are pre-read.
+        if response.is_stream_consumed:
+            content = response.content
+            if len(content) > limit:
+                raise _too_large_error()
+            return content
+
+        body = bytearray()
+        if not encodings:
+            async for chunk in response.aiter_raw(chunk_size=_STREAM_CHUNK_BYTES):
+                if len(body) + len(chunk) > limit:
+                    raise _too_large_error()
+                body.extend(chunk)
+            return bytes(body)
+
+        # Fallback bounded decompression if upstream ignores Accept-Encoding: identity.
+        # Uses zlib max_length so a compressed bomb cannot exceed `limit` bytes in RAM.
+        encoding = encodings[0]
+        wbits = 16 + zlib.MAX_WBITS if encoding == "gzip" else zlib.MAX_WBITS
+        decompressor = zlib.decompressobj(wbits)
+        raw_total = 0
+        first_chunk = True
         try:
-            return await self._http.request(method, url, **kwargs)
+            async for chunk in response.aiter_raw(chunk_size=_STREAM_CHUNK_BYTES):
+                raw_total += len(chunk)
+                if raw_total > limit:
+                    raise _too_large_error()
+                remaining = limit - len(body)
+                try:
+                    out = decompressor.decompress(chunk, remaining + 1)
+                except zlib.error:
+                    if encoding == "deflate" and first_chunk:
+                        decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                        out = decompressor.decompress(chunk, remaining + 1)
+                    else:
+                        raise
+                first_chunk = False
+                if len(body) + len(out) > limit or decompressor.unconsumed_tail:
+                    raise _too_large_error()
+                body.extend(out)
+            remaining = limit - len(body)
+            tail = decompressor.flush(remaining + 1)
+            if len(body) + len(tail) > limit:
+                raise _too_large_error()
+            body.extend(tail)
+        except zlib.error:
+            raise School21Error(502, "School21 вернула некорректные данные.") from None
+        return bytes(body)
+
+    async def _request(self, method: str, url: str, **kwargs) -> _BufferedResponse:
+        try:
+            async with self._http.stream(method, url, **kwargs) as response:
+                content = await self._read_bounded_body(response)
+                return _BufferedResponse(
+                    status_code=response.status_code,
+                    headers=response.headers,
+                    content=content,
+                )
+        except School21Error:
+            raise
         except httpx.TimeoutException:
             raise School21Error(504, "School21 не ответила вовремя. Повторите попытку.") from None
-        except httpx.RequestError:
+        except (httpx.RequestError, httpx.StreamError):
             raise School21Error(502, "Не удалось связаться со School21. Проверьте подключение.") from None
 
     async def _tokens(self, form: dict, generation: int, *, refresh: bool = False) -> None:

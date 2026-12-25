@@ -124,6 +124,7 @@ async function request(url, { method = "GET", body, signal, auth = true } = {}) 
     if (!response.ok) {
       const error = new Error(payload.error || `Запрос не выполнен (${response.status}).`);
       error.status = response.status;
+      error.sessionExpired = response.headers?.get?.("x-session-expired") === "1";
       if (response.status === 401 && auth && !signal?.aborted) {
         showLogin("Сессия завершилась. Войди снова.");
         initializeSession(false);
@@ -361,16 +362,39 @@ function enterWorkspace(session) {
   $("peer-context").value = state.login;
   navigate("overview", true);
 }
+function isLocalSessionError(error, demo = false) {
+  if (error.sessionExpired) return true;
+  if (demo && (error.status === 401 || error.status === 403)) return true;
+  return (error.status === 401 || error.status === 403) && /сессия|csrf/i.test(error.message || "");
+}
 async function authenticate(demo, body) {
   if (state.authBusy) return;
   const current = beginSessionOperation(), scope = sessionScope;
   state.authBusy = true; authControls();
   $("auth-message").classList.remove("error"); $("auth-message").textContent = demo ? "Открываем вымышленный кампус…" : "Проверяем аккаунт…";
+  const endpoint = demo ? "/api/demo" : "/api/login";
+  const send = () => request(endpoint, { method: "POST", body: body || {}, auth: false, signal: scope.signal });
   try {
-    const session = await request(demo ? "/api/demo" : "/api/login", { method: "POST", body: body || {}, auth: false, signal: scope.signal });
+    let session;
+    try {
+      session = await send();
+    } catch (error) {
+      if (current !== sessionGeneration || error.name === "AbortError" || !isLocalSessionError(error, demo)) throw error;
+      const fresh = await request("/api/session", { auth: false, signal: scope.signal });
+      if (current !== sessionGeneration) return;
+      state.session = fresh;
+      session = await send();
+    }
     if (current === sessionGeneration) enterWorkspace(session);
   } catch (error) {
     if (current !== sessionGeneration || error.name === "AbortError") return;
+    if (isLocalSessionError(error, demo)) {
+      state.authBusy = false;
+      $("auth-message").textContent = error.message || "Сессия обновилась. Повтори вход.";
+      $("auth-message").classList.add("error");
+      initializeSession(false);
+      return;
+    }
     $("auth-message").textContent = error.status === 401 ? "Не удалось войти. Проверь имя пользователя и пароль." : (error.message || "Не удалось подключиться к серверу авторизации School21."); $("auth-message").classList.add("error");
   } finally {
     if (body) body.password = "";
@@ -682,9 +706,9 @@ function renderGraph() {
     const nodes = list(payload, "nodes"), edges = list(payload, "edges"), result = el("div"); target.append(result);
     const byId = new Map(nodes.map((node) => [String(node.id), node]));
     const byHandle = new Map();
-    nodes.forEach((node) => (node.items || []).filter(Boolean).forEach((item) => (item.handles || []).forEach((handle) => byHandle.set(handle, item))));
+    nodes.forEach((node) => (node.items || []).filter(Boolean).forEach((item) => (item.handles || []).forEach((handle) => byHandle.set(`${node.id}:${handle}`, item))));
     function endpoint(nodeId, handle) {
-      const item = byHandle.get(handle);
+      const item = handle !== undefined && handle !== null ? byHandle.get(`${nodeId}:${handle}`) : null;
       if (item) return button(item.code || `ID ${item.entityId}`, () => openStudy(item.entityType === "COURSE" ? "courses" : "projects", item.entityId), "text-button");
       return el("span", "", byId.get(String(nodeId))?.label || text(nodeId));
     }
@@ -768,7 +792,7 @@ $("logout-button").addEventListener("click", async () => {
     showLogin(); state.session = session; authControls();
   } catch (error) {
     if (current !== sessionGeneration || error.name === "AbortError") return;
-    if (error.status === 401) { showLogin("Сессия завершилась. Войди снова."); initializeSession(false); return; }
+    if (error.status === 401 || error.status === 403) { showLogin("Сессия завершилась. Войди снова."); initializeSession(false); return; }
     state.authBusy = false; navigate(state.section);
     $("notice").textContent = errorMessage(error); $("notice").hidden = false;
   } finally { $("workspace").inert = false; control.disabled = false; control.textContent = "Выйти"; }

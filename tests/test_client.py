@@ -160,6 +160,7 @@ async def test_requests_identify_compass_consistently_for_auth_refresh_and_api()
         seen.append(request)
         assert request.headers["user-agent"] == f"S21-Compass/{__version__}"
         assert request.headers["accept"] == "application/json"
+        assert request.headers["accept-encoding"] == "identity"
         if request.method == "POST":
             return tokens()
         if len([r for r in seen if r.method == "GET"]) == 1:
@@ -754,4 +755,82 @@ async def test_invalid_unicode_credentials_are_safe_before_network(username, pas
     with pytest.raises(School21Error) as error:
         await client.login(username, password, nickname)
     assert error.value.status == 400 and "private-marker" not in str(error.value)
+    await client.close()
+
+
+async def test_bounded_stream_rejects_oversized_body_and_sends_identity_encoding():
+    from s21_compass.client import MAX_RESPONSE_BYTES
+
+    chunks_yielded = 0
+    seen_encodings = []
+
+    class OversizedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            chunk = b"x" * (64 * 1024)
+            # Would total 16 MiB if unbounded; bounded reader must stop at 8 MiB.
+            for _ in range(256):
+                chunks_yielded += 1
+                yield chunk
+
+    def handle(request):
+        seen_encodings.append(request.headers.get("accept-encoding"))
+        if request.method == "POST":
+            return tokens()
+        return httpx.Response(200, stream=OversizedStream())
+
+    client = School21Client(transport=httpx.MockTransport(handle))
+    await client.login("owner", "test-password")
+    with pytest.raises(School21Error) as error:
+        await client.get("sales")
+    assert error.value.status == 502
+    assert seen_encodings == ["identity", "identity"]
+    assert chunks_yielded <= (MAX_RESPONSE_BYTES // (64 * 1024)) + 2
+    await client.close()
+
+
+async def test_rejects_stacked_content_encoding_and_gzip_bomb_while_allowing_small_gzip():
+    import gzip
+
+    class ByteChunks(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):
+            for offset in range(0, len(self._data), 4096):
+                yield self._data[offset : offset + 4096]
+
+    small_gz = gzip.compress(b'{"sales": []}')
+    bomb_gz = gzip.compress(b"A" * 200_000)
+
+    def handle(request):
+        if request.method == "POST":
+            return tokens()
+        if request.url.path.endswith("/graph"):
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip, gzip"},
+                stream=ByteChunks(small_gz),
+            )
+        if request.url.path.endswith("/campuses"):
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip"},
+                stream=ByteChunks(bomb_gz),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=ByteChunks(small_gz),
+        )
+
+    client = School21Client(transport=httpx.MockTransport(handle), max_response_bytes=32 * 1024)
+    await client.login("owner", "test-password")
+    assert await client.get("sales") == {"sales": []}
+    with pytest.raises(School21Error) as stacked:
+        await client.get("graph")
+    assert stacked.value.status == 502
+    with pytest.raises(School21Error) as bomb:
+        await client.get("campuses")
+    assert bomb.value.status == 502
     await client.close()

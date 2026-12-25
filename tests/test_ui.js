@@ -35,6 +35,7 @@ function descendants(node) { return [node, ...node.children.flatMap(descendants)
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 function fixture() {
   const roots = new Map(), requests = [];
+  let sessionFetches = 0;
   const document = {
     body: new Element("body", true),
     createElement: (tag) => new Element(tag),
@@ -44,16 +45,37 @@ function fixture() {
       const root = new Element("div", true); root.id = id; roots.set(id, root); return root;
     },
   };
+  document.getElementById("navigation").querySelectorAll = () => [];
   const context = vm.createContext({ document, Node: Element, AbortController, DOMException, URLSearchParams, Intl, setTimeout, clearTimeout,
     fetch: (url, options) => {
-      if (url === "/api/session") return Promise.resolve({ ok: true, json: async () => ({ authenticated: false, csrf: "fixture" }) });
-      return new Promise((resolve) => requests.push({ url, signal: options.signal, respond: (payload, status = 200) => resolve({ ok: status < 400, status, json: async () => payload }) }));
+      if (url === "/api/session") {
+        sessionFetches += 1;
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ authenticated: false, csrf: `fixture-${sessionFetches}` }) });
+      }
+      return new Promise((resolve, reject) => {
+        const entry = {
+          url,
+          method: options?.method || "GET",
+          headers: options?.headers || {},
+          signal: options?.signal,
+          respond: (payload, status = 200, responseHeaders = {}) => resolve({
+            ok: status < 400,
+            status,
+            headers: { get: (name) => responseHeaders[name.toLowerCase()] ?? null },
+            json: async () => payload,
+          }),
+        };
+        if (options?.signal) {
+          options.signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        }
+        requests.push(entry);
+      });
     },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../src/s21_compass/static/app.js"), "utf8"), context);
-  const api = vm.runInContext("({ state, renderStudies, renderCampus, peerBrowser, searchableChoice, matchesSearch, campusChoices, renderConditions, renderGraph })", context);
+  const api = vm.runInContext("({ state, renderStudies, renderCampus, peerBrowser, searchableChoice, matchesSearch, campusChoices, renderConditions, renderGraph, enterWorkspace, authenticate })", context);
   vm.runInContext('pageScope = createScope(); state.login = "fixture-peer";', context);
-  return { ...api, document, requests, context, get: (id) => document.getElementById(id), content: document.getElementById("content") };
+  return { ...api, document, requests, context, getSessionFetches: () => sessionFetches, get: (id) => document.getElementById(id), content: document.getElementById("content") };
 }
 function findButton(node, caption) { return descendants(node).find((item) => item.tagName === "button" && item.textContent === caption); }
 function studies(count, status, prefix = status) { return { projects: Array.from({ length: count }, (_, index) => ({ id: index + 1, title: `${prefix} ${index + 1}`, status })) }; }
@@ -168,4 +190,75 @@ test("null elements in start conditions preserve valid rules and graph help uses
   assert.equal(ui.requests.some((request) => request.url.includes("projects/C2")), false);
   for (const request of ui.requests.slice(1)) request.respond(request.url === "/api/data/campuses" ? { campuses: [] } : request.url.includes("/participants") ? { participants: [] } : { projectId: 42, title: "Catalog project", startConditions: [null] });
   await flush(); assert.match(ui.get("detail-content").textContent, /Условие не описано/);
+});
+
+test("logout recovers to login screen and refreshes CSRF on both 401 and 403", async () => {
+  for (const status of [401, 403]) {
+    const ui = fixture(); await flush();
+    ui.enterWorkspace({ authenticated: true, login: "demo-peer", demo: true, csrf: "stale-csrf" });
+    ui.state.section = "peers";
+    const beforeSessions = ui.getSessionFetches();
+    ui.get("logout-button").emit("click");
+    const logoutReq = ui.requests.find((r) => r.url === "/api/logout");
+    assert.ok(logoutReq);
+    logoutReq.respond({ error: "Сессия истекла. Обновите страницу." }, status, { "x-session-expired": "1" });
+    await flush(); await flush();
+    assert.equal(ui.get("workspace").hidden, true);
+    assert.equal(ui.get("login-screen").hidden, false);
+    assert.equal(ui.getSessionFetches(), beforeSessions + 1);
+    assert.equal(ui.state.session?.csrf, `fixture-${beforeSessions + 1}`);
+  }
+});
+
+test("stale login or demo page refreshes CSRF session once on expiry without retrying bad credentials", async () => {
+  const ui = fixture(); await flush();
+  const initialSessions = ui.getSessionFetches();
+  const demoAttempt = ui.authenticate(true);
+  await flush();
+  assert.equal(ui.requests[0].url, "/api/demo");
+  assert.equal(ui.requests[0].headers["X-CSRF-Token"], `fixture-${initialSessions}`);
+  ui.requests[0].respond({ error: "Сессия истекла. Обновите страницу." }, 401, { "x-session-expired": "1" });
+  await flush(); await flush();
+  assert.equal(ui.getSessionFetches(), initialSessions + 1);
+  assert.equal(ui.requests[1].url, "/api/demo");
+  assert.equal(ui.requests[1].headers["X-CSRF-Token"], `fixture-${initialSessions + 1}`);
+  ui.requests[1].respond({ authenticated: true, login: "demo-peer", demo: true, csrf: "new-csrf" }, 200);
+  await demoAttempt; await flush();
+  assert.equal(ui.get("workspace").hidden, false);
+  // Abort background overview fetches spawned by enterWorkspace so 30s request timers clear immediately.
+  vm.runInContext("pageScope?.abort();", ui.context);
+  await flush();
+
+  // Genuine wrong credentials (401 without X-Session-Expired) must NOT retry or re-fetch /api/session.
+  const ui2 = fixture(); await flush();
+  const s2 = ui2.getSessionFetches();
+  const badLogin = ui2.authenticate(false, { username: "u", password: "wrong", login: "" });
+  await flush();
+  assert.equal(ui2.requests.length, 1);
+  ui2.requests[0].respond({ error: "Не удалось войти. Проверьте учётные данные." }, 401);
+  await badLogin; await flush();
+  assert.equal(ui2.requests.length, 1);
+  assert.equal(ui2.getSessionFetches(), s2);
+  assert.match(ui2.get("auth-message").textContent, /Не удалось войти/);
+});
+
+test("graph edge endpoints scope handle lookup by node id to prevent collisions", async () => {
+  const ui = fixture(); await flush();
+  ui.renderGraph();
+  ui.requests[0].respond({
+    nodes: [
+      { id: "node-a", label: "Group A", items: [{ id: "i1", code: "C1", entityType: "PROJECT", entityId: 101, handles: ["out-1"] }] },
+      { id: "node-b", label: "Group B", items: [{ id: "i2", code: "C2", entityType: "PROJECT", entityId: 202, handles: ["out-1"] }] },
+    ],
+    edges: [
+      { id: "e1", source: "node-a", target: "node-b", sourceHandle: "out-1", targetHandle: "out-1" },
+    ],
+  });
+  await flush();
+  const depLists = descendants(ui.content).filter((n) => n.tagName === "ul" && n.className === "dependency-list");
+  assert.equal(depLists.length, 2);
+  // Both incoming and outgoing views must render C1 -> C2 (not C2 -> C2!).
+  for (const ul of depLists) {
+    assert.match(ul.textContent, /C1 → C2/);
+  }
 });

@@ -596,3 +596,101 @@ async def test_expiry_during_client_close_cannot_rotate_session(endpoint):
         renewed = await web.get("/api/session")
         assert renewed.status_code == 200 and not renewed.json()["authenticated"]
         assert web.cookies[COOKIE_NAME] != identifier and identifier not in app.state.sessions
+
+
+async def test_parallel_gets_do_not_serialize_and_logout_is_not_blocked_by_slow_get():
+    both_entered = asyncio.Event()
+    release_gets = asyncio.Event()
+    in_flight = 0
+
+    class ConcurrentClient:
+        authenticated = True
+        demo = False
+        login_name = "owner"
+
+        async def login(self, *args):
+            pass
+
+        async def get(self, path, params=None):
+            nonlocal in_flight
+            in_flight += 1
+            if in_flight >= 2:
+                both_entered.set()
+            await release_gets.wait()
+            return {"path": path}
+
+        async def overview(self, login=None):
+            return await self.get(f"overview/{login}")
+
+        async def close(self):
+            self.authenticated = False
+
+    app = create_app(client_factory=ConcurrentClient)
+    async with app.router.lifespan_context(app), browser(app) as web:
+        assert (await web.post("/api/login", headers=await csrf_headers(web), json={
+            "username": "owner", "password": "private-marker"
+        })).status_code == 200
+        first_get = asyncio.create_task(web.get("/api/data/sales"))
+        second_get = asyncio.create_task(web.get("/api/overview/owner"))
+        # Both GETs must enter upstream concurrently rather than serializing on session.lock.
+        await asyncio.wait_for(both_entered.wait(), 0.2)
+
+        # Logout must complete immediately while GETs are still hanging upstream.
+        logout_headers = await csrf_headers(web)
+        logout_resp = await asyncio.wait_for(
+            web.post("/api/logout", headers=logout_headers), 0.2
+        )
+        assert logout_resp.status_code == 200 and not logout_resp.json()["authenticated"]
+
+        # Unblock the hung GETs; neither may return stale data after logout.
+        release_gets.set()
+        responses = await asyncio.wait_for(asyncio.gather(first_get, second_get), 0.5)
+        assert [r.status_code for r in responses] == [401, 401]
+
+
+async def test_hung_expired_client_close_does_not_block_static_or_other_sessions():
+    release_close = asyncio.Event()
+
+    class HungCloseClient:
+        authenticated = True
+        demo = False
+        login_name = "owner"
+
+        async def login(self, *args):
+            pass
+
+        async def close(self):
+            self.authenticated = False
+            await release_close.wait()
+
+    app = create_app(client_factory=HungCloseClient)
+    async with app.router.lifespan_context(app), browser(app) as first, browser(app) as other:
+        assert (await first.post("/api/login", headers=await csrf_headers(first), json={
+            "username": "owner", "password": "private-marker"
+        })).status_code == 200
+        app.state.sessions[first.cookies[COOKIE_NAME]].touched_at -= 3601
+
+        # Neither /static/* nor another browser's /api/session may wait for HungCloseClient.close().
+        static_resp = await asyncio.wait_for(other.get("/static/app.js"), 0.2)
+        session_resp = await asyncio.wait_for(other.get("/api/session"), 0.2)
+        assert static_resp.status_code == 200
+        assert session_resp.status_code == 200
+        release_close.set()
+
+
+@pytest.mark.parametrize("endpoint", ["/api/login", "/api/demo", "/api/logout"])
+@pytest.mark.parametrize("reason", ["expired", "missing"])
+async def test_expired_or_missing_session_returns_401_on_mutations(endpoint, reason):
+    app = create_app()
+    async with app.router.lifespan_context(app), browser(app) as web:
+        headers = await csrf_headers(web)
+        if reason == "expired":
+            app.state.sessions[web.cookies[COOKIE_NAME]].touched_at -= 3601
+        else:
+            web.cookies.clear()
+        response = await web.post(endpoint, headers=headers, json={
+            "username": "owner", "password": "private-marker"
+        })
+        assert response.status_code == 401
+        assert set(response.json()) == {"error"}
+        assert response.headers.get("x-session-expired") == "1"

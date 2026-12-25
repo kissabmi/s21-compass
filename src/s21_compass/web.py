@@ -37,6 +37,10 @@ SECURITY_HEADERS = {
 }
 
 
+class _SessionError(School21Error):
+    """Local browser session or CSRF rejection (distinct from upstream School21 auth errors)."""
+
+
 @dataclass
 class BrowserSession:
     csrf: str = field(default_factory=lambda: secrets.token_urlsafe(32))
@@ -90,6 +94,7 @@ def _check_loopback(request: Request) -> None:
 
 def create_app(*, client_factory=School21Client) -> FastAPI:
     sessions: dict[str, BrowserSession] = {}
+    closing_tasks: set[asyncio.Task] = set()
 
     async def dispose(session: BrowserSession) -> None:
         if session.client is not None:
@@ -101,15 +106,36 @@ def create_app(*, client_factory=School21Client) -> FastAPI:
         with suppress(Exception):
             await asyncio.wait_for(client.close(), timeout=CLIENT_CLOSE_SECONDS)
 
+    def schedule_close(client) -> None:
+        task = asyncio.create_task(close_client(client))
+        closing_tasks.add(task)
+        task.add_done_callback(closing_tasks.discard)
+
+    def pop_expired_clients(identifier: str | None = None) -> list:
+        clients = []
+        candidates = (
+            [(identifier, sessions.get(identifier))]
+            if identifier is not None
+            else list(sessions.items())
+        )
+        for key, session in candidates:
+            if session is not None and session.expired() and not session.lock.locked():
+                sessions.pop(key, None)
+                if session.client is not None:
+                    client, session.client = session.client, None
+                    clients.append(client)
+        return clients
+
+    def detach_expired(identifier: str | None = None) -> None:
+        # Evict expired unlocked sessions synchronously and close clients in background tasks
+        # so a hung close() never blocks unrelated HTTP requests.
+        for client in pop_expired_clients(identifier):
+            schedule_close(client)
+
     async def cleanup() -> None:
-        expired = []
-        for identifier, session in list(sessions.items()):
-            if session.expired() and not session.lock.locked():
-                async with session.lock:
-                    if sessions.get(identifier) is session and session.expired():
-                        sessions.pop(identifier)
-                        expired.append(session)
-        await asyncio.gather(*(dispose(session) for session in expired))
+        clients = pop_expired_clients()
+        if clients:
+            await asyncio.gather(*(close_client(client) for client in clients))
 
     async def cleanup_loop() -> None:
         while True:
@@ -128,13 +154,16 @@ def create_app(*, client_factory=School21Client) -> FastAPI:
             remaining = list(sessions.values())
             sessions.clear()
             await asyncio.gather(*(dispose(session) for session in remaining))
+            if closing_tasks:
+                await asyncio.gather(*list(closing_tasks), return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.sessions = sessions
 
     @app.exception_handler(School21Error)
     async def safe_error(request: Request, error: School21Error):
-        return JSONResponse({"error": error.message}, status_code=error.status)
+        headers = {"X-Session-Expired": "1"} if isinstance(error, _SessionError) else None
+        return JSONResponse({"error": error.message}, status_code=error.status, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError):
@@ -149,10 +178,11 @@ def create_app(*, client_factory=School21Client) -> FastAPI:
     async def guard(request: Request, call_next):
         try:
             _check_loopback(request)
-            await cleanup()
             response = await call_next(request)
         except School21Error as error:
-            response = JSONResponse({"error": error.message}, status_code=error.status)
+            headers = {"X-Session-Expired": "1"} if isinstance(error, _SessionError) else None
+            response = JSONResponse({"error": error.message}, status_code=error.status,
+                                    headers=headers)
         except Exception:  # noqa: BLE001 -- no exception text or traceback may echo credentials
             response = JSONResponse({"error": "Не удалось обработать запрос. Повторите попытку."},
                                     status_code=500)
@@ -164,19 +194,21 @@ def create_app(*, client_factory=School21Client) -> FastAPI:
         identifier = request.cookies.get(COOKIE_NAME, "")
         session = sessions.get(identifier)
         if session is None or session.expired():
-            raise School21Error(403 if mutation else 401, "Сессия истекла. Обновите страницу.")
+            if session is not None:
+                detach_expired(identifier)
+            raise _SessionError(401, "Сессия истекла. Обновите страницу.")
         if mutation:
             tokens = request.headers.getlist("x-csrf-token")
             if len(tokens) != 1 or not secrets.compare_digest(
                 tokens[0].encode("utf-8"), session.csrf.encode("ascii")
             ):
-                raise School21Error(403, "Недопустимый CSRF token. Обновите страницу.")
+                raise _SessionError(403, "Недопустимый CSRF token. Обновите страницу.")
         session.touched_at = time.monotonic()
         return identifier, session
 
     def still_current(identifier: str, session: BrowserSession) -> None:
         if sessions.get(identifier) is not session or session.expired():
-            raise School21Error(401, "Сессия изменилась. Обновите страницу.")
+            raise _SessionError(401, "Сессия изменилась. Обновите страницу.")
 
     def cookie(response: JSONResponse, identifier: str, request: Request) -> JSONResponse:
         response.set_cookie(COOKIE_NAME, identifier, httponly=True, samesite="strict",
@@ -193,9 +225,10 @@ def create_app(*, client_factory=School21Client) -> FastAPI:
 
     @app.get("/api/session")
     async def session_info(request: Request):
+        detach_expired()
         identifier = request.cookies.get(COOKIE_NAME, "")
         session = sessions.get(identifier)
-        if session is None:
+        if session is None or session.expired():
             if len(sessions) >= MAX_SESSIONS:
                 raise School21Error(429, "Слишком много локальных сессий. Подождите и повторите.")
             identifier = secrets.token_urlsafe(32)
@@ -270,14 +303,15 @@ def create_app(*, client_factory=School21Client) -> FastAPI:
     @app.get("/api/overview/{login}")
     async def overview(login: str, request: Request):
         identifier, session = current(request)
+        nickname = validate_login(login)
         async with session.lock:
             still_current(identifier, session)
             client = authenticated(session)
-            result = await client.overview(validate_login(login))
-            still_current(identifier, session)
-            if not client.authenticated:
-                raise School21Error(401, "Сессия истекла. Войдите снова.")
-            return result
+        result = await client.overview(nickname)
+        still_current(identifier, session)
+        if session.client is not client or not client.authenticated:
+            raise School21Error(401, "Сессия истекла. Войдите снова.")
+        return result
 
     @app.get("/api/data/{path:path}")
     async def data(path: str, request: Request):
@@ -290,9 +324,12 @@ def create_app(*, client_factory=School21Client) -> FastAPI:
         validate_resource(path, params)
         async with session.lock:
             still_current(identifier, session)
-            result = await authenticated(session).get(path, params)
-            still_current(identifier, session)
-            return result
+            client = authenticated(session)
+        result = await client.get(path, params)
+        still_current(identifier, session)
+        if session.client is not client or not client.authenticated:
+            raise School21Error(401, "Сессия истекла. Войдите снова.")
+        return result
 
     @app.get("/")
     async def index():
